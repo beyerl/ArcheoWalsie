@@ -450,6 +450,24 @@ function locateLabel(){document.getElementById('btnLocate').textContent=t(watchI
 function setBtn(id,on){document.getElementById(id).classList.toggle('on',on);}
 function toast(t){const el=document.getElementById('toast');el.textContent=t;el.style.display='block';clearTimeout(toast._t);toast._t=setTimeout(()=>el.style.display='none',3500);}
 
+// Browsers hand out raw fixes that, especially when GPS falls back to Wi-Fi/cell positions, hop by 30–50 m.
+// Native map apps smooth them; do the same with a simple Kalman filter: each fix is weighted by its reported
+// accuracy, uncertainty grows only as fast as a walker can move, and fixes that jump far beyond both
+// uncertainties are strongly down-weighted (a real move still gets through as the uncertainty grows).
+const gps={lat:0,lng:0,v:-1,t:0};
+function gpsFilter(lat,lng,acc,speed,ts){
+  const R0=Math.max(acc||30,3)**2;
+  if(gps.v<0||ts-gps.t>30000){Object.assign(gps,{lat,lng,v:R0,t:ts});return gps;}
+  if(ts<=gps.t) return null;                                   // stale/duplicate fix
+  const q=Math.max(2,speed||0);                                // m/s: walking pace, more if the device reports speed
+  gps.v+=(ts-gps.t)/1000*q*q; gps.t=ts;
+  const d=haversine(gps.lat,gps.lng,lat,lng), gate=3*Math.sqrt(gps.v+R0);
+  const R=d>gate?R0*(d/gate)**2:R0;                            // outlier: inflate its variance
+  const k=gps.v/(gps.v+R);
+  gps.lat+=k*(lat-gps.lat); gps.lng+=k*(lng-gps.lng); gps.v*=1-k;
+  return gps;
+}
+
 function updatePosition(lat,lng,acc,simulated){
   me={lat,lng};
   if(!meMarker){
@@ -480,10 +498,12 @@ document.getElementById('btnLocate').onclick=()=>{
   if(watchId!==null){navigator.geolocation.clearWatch(watchId);watchId=null;setBtn('btnLocate',false);locateLabel();setStatus(()=>t('stopped'),true);return;}
   setStatus(()=>t('waiting'));
   following=true;setBtn('btnFollow',true);
+  gps.v=-1;
   watchId=navigator.geolocation.watchPosition(
-    p=>updatePosition(p.coords.latitude,p.coords.longitude,p.coords.accuracy,false),
+    p=>{const g=gpsFilter(p.coords.latitude,p.coords.longitude,p.coords.accuracy,p.coords.speed,p.timestamp);
+        if(g) updatePosition(g.lat,g.lng,p.coords.accuracy,false);},
     e=>{setStatus(()=>t('unavail',{m:e.message})+(location.protocol==='http:'?t('needsHttps'):''));},
-    {enableHighAccuracy:true,maximumAge:5000,timeout:20000});
+    {enableHighAccuracy:true,maximumAge:0,timeout:20000});
   locateLabel();
 };
 document.getElementById('btnFollow').onclick=()=>{following=!following;setBtn('btnFollow',following);if(following&&me)map.setView([me.lat,me.lng],Math.max(map.getZoom(),16));};
