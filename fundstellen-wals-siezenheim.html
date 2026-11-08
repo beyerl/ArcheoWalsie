@@ -438,7 +438,8 @@ function renderList(){
 }
 
 // ---------- location ----------
-let me=null, meMarker=null, accCircle=null, watchId=null, following=false, alertOn=false;
+let me=null, meMarker=null, accCircle=null, watchId=null, following=false, alertOn=false, gpsPaused=false, listAt=0;
+const LIST_EVERY=5000;
 const alerted=new Set(); const ALERT_RADIUS=75;
 const statusEl=document.getElementById('status');
 const topEl=document.getElementById('top');
@@ -481,7 +482,7 @@ function updatePosition(lat,lng,acc,simulated){
     (acc?`GPS ±<b>${Math.round(acc)} m</b> · `:'') +
     t('within',{a:n100,b:n500}) +
     (nearest?'<br>'+t('nearest',{name:findName(nearest.f),epoch:epochName(nearest.f.epoch),d:fmtDist(nearest.d),dir:compass(bearing(lat,lng,nearest.f.lat,nearest.f.lon))}):''));
-  if(following) map.setView([lat,lng],Math.max(map.getZoom(),16));
+  if(following && !document.hidden) map.setView([lat,lng],Math.max(map.getZoom(),16));
   if(alertOn){
     near.filter(x=>x.d<=ALERT_RADIUS && !alerted.has(x.f.id)).forEach(x=>{
       alerted.add(x.f.id);
@@ -489,8 +490,20 @@ function updatePosition(lat,lng,acc,simulated){
       try{navigator.vibrate&&navigator.vibrate([150,80,150]);}catch(e){}
     });
   }
-  renderList();
-  if(ar.on) arPlace();
+  // rebuilding the list on every fix is wasted work: the distances are rounded to 5 m and nobody sees a hidden page
+  if(!document.hidden){
+    const now=Date.now();
+    if(simulated||now-listAt>LIST_EVERY){listAt=now;renderList();}
+    if(ar.on) arPlace();
+  }
+}
+
+function gpsWatch(){
+  watchId=navigator.geolocation.watchPosition(
+    p=>{const g=gpsFilter(p.coords.latitude,p.coords.longitude,p.coords.accuracy,p.coords.speed,p.timestamp);
+        if(g) updatePosition(g.lat,g.lng,p.coords.accuracy,false);},
+    e=>{setStatus(()=>t('unavail',{m:e.message})+(location.protocol==='http:'?t('needsHttps'):''));},
+    {enableHighAccuracy:true,maximumAge:0,timeout:20000});
 }
 
 document.getElementById('btnLocate').onclick=()=>{
@@ -499,16 +512,27 @@ document.getElementById('btnLocate').onclick=()=>{
   setStatus(()=>t('waiting'));
   following=true;setBtn('btnFollow',true);
   gps.v=-1;
-  watchId=navigator.geolocation.watchPosition(
-    p=>{const g=gpsFilter(p.coords.latitude,p.coords.longitude,p.coords.accuracy,p.coords.speed,p.timestamp);
-        if(g) updatePosition(g.lat,g.lng,p.coords.accuracy,false);},
-    e=>{setStatus(()=>t('unavail',{m:e.message})+(location.protocol==='http:'?t('needsHttps'):''));},
-    {enableHighAccuracy:true,maximumAge:0,timeout:20000});
+  gpsWatch();
   locateLabel();
 };
 document.getElementById('btnFollow').onclick=()=>{following=!following;setBtn('btnFollow',following);if(following&&me)map.setView([me.lat,me.lng],Math.max(map.getZoom(),16));};
 document.getElementById('btnAlert').onclick=()=>{alertOn=!alertOn;setBtn('btnAlert',alertOn);alerted.clear();toast(alertOn?t('alertOn',{r:ALERT_RADIUS}):t('alertOff'));if(me)updatePosition(me.lat,me.lng,accCircle&&accCircle.getRadius(),watchId===null);};
 map.on('dragstart',()=>{if(following){following=false;setBtn('btnFollow',false);}});
+// High-accuracy GPS and the AR camera are what heat up a phone. Release them while the page is not visible;
+// GPS only stays on in the background when the proximity alert needs it.
+document.addEventListener('visibilitychange',()=>{
+  if(ar.stream) ar.stream.getVideoTracks().forEach(x=>x.enabled=!document.hidden);
+  if(document.hidden){
+    if(watchId!==null&&!alertOn){navigator.geolocation.clearWatch(watchId);watchId=null;gpsPaused=true;}
+    return;
+  }
+  if(gpsPaused){gpsPaused=false;gpsWatch();}
+  if(me){
+    listAt=Date.now();renderList();
+    if(following) map.setView([me.lat,me.lng],Math.max(map.getZoom(),16));
+    if(ar.on) arPlace();
+  }
+});
 map.on('contextmenu',e=>{ if(watchId!==null) return; updatePosition(e.latlng.lat,e.latlng.lng,0,true); });
 
 // overlay controls
@@ -564,6 +588,9 @@ document.getElementById('btnLang').onclick=()=>{
 const HUT={lat:47.72453,lon:13.00721,ele:1663}; // Zeppezauerhaus (ÖAV), just below the Geiereck summit of the Untersberg
 const AR_RANGE=2000, EYE_H=1.6, DECLINATION=4.6;  // magnetic declination at Salzburg (2026), compasses report magnetic north
 const AR_FOV0=66;                                 // assumed camera field of view across the long side of the video
+const AR_FRAME=30;                                // ms between rendered AR frames
+// metres per model unit: approximate real-world size, the same for every model of a type, independent of distance
+const AR_SIZE={Kirche:18, Schloss:30, Schanze:20, Siedlung:10, Haus:10, 'vermutete Siedlung':10, Grenzstation:12, Birnbaum:12, 'Produktionsstätte':5, Grab:3, Hortfund:1.5, default:1.5};
 const DEM_Z=DEM.z.split(',').map(Number);
 function demAt(lat,lon){
   const r=(lat-DEM.lat0)/DEM.dlat, c=(lon-DEM.lon0)/DEM.dlon;
@@ -577,7 +604,7 @@ function groundAt(lat,lon){
   return best.ele;
 }
 
-const ar={on:false, T:null, yaw:0, pitch:0, cal:false, corr:null, sensor:false, rel:null, objs:[], hut:null,
+const ar={on:false, T:null, yaw:0, pitch:0, cal:false, corr:null, sensor:false, rel:null, objs:[], models:new Map(), hut:null,
   fov:(()=>{try{return +localStorage.getItem('arFov')||AR_FOV0;}catch(e){return AR_FOV0;}})()};
 const arEl=document.getElementById('ar'), arVideo=document.getElementById('arVideo'), arLabels=document.getElementById('arLabels'),
   arCard=document.getElementById('arCard'), arEdge=document.getElementById('arEdge');
@@ -661,29 +688,32 @@ function arPlace(){
   ar.objs.forEach(o=>{ar.scene.remove(o.g);o.el.remove();}); ar.objs=[];
   if(!me){ setArStat(); return; }
   const eye=groundAt(me.lat,me.lng)+EYE_H;
-  const put=(lat,lon,ele,k,minS)=>{
+  const put=(lat,lon,ele,size)=>{
     const d=haversine(me.lat,me.lng,lat,lon), b=bearing(me.lat,me.lng,lat,lon)*Math.PI/180;
     // earth curvature with standard refraction (k=0.13); about 7 m at the Untersberg
     const y=ele-eye-d*d/(2*6371000)*0.87;
-    return {d,pos:new ar.T.Vector3(d*Math.sin(b),y,-d*Math.cos(b)),s:Math.max(minS,d*k)};
+    return {d,pos:new ar.T.Vector3(d*Math.sin(b),y,-d*Math.cos(b)),s:size(d)};
   };
+  // models are built once and reused: rebuilding them on every GPS fix leaked geometries and materials
+  const model=(key,build)=>{let g=ar.models.get(key); if(!g){g=build();ar.models.set(key,g);} return g;};
   const mk=(g,p,el,f)=>{g.position.copy(p.pos);g.scale.setScalar(p.s);g.userData.f=f;ar.scene.add(g);ar.objs.push({g,el,p,f});};
-  // models grow with distance so they stay visible (about 2.3° tall) while still standing on their true spot
+  // finds have their real size, so only perspective decides how large they appear
   FINDS.filter(f=>active.has(f.epoch)).forEach(f=>{
     // Within 30 m (blending back to "ele" by 100 m), take the find's ground from the same DEM as the eye height: the stored "ele" can differ from
     // the coarse DEM by several metres, which at a few dozen metres would lift the model far off the horizon.
     const d0=haversine(me.lat,me.lng,f.lat,f.lon), dem=demAt(f.lat,f.lon);
     const w=dem===null?0:Math.max(0,Math.min(1,(100-d0)/70));
-    const p=put(f.lat,f.lon,f.ele+w*((dem??f.ele)-f.ele),0.04,4); if(p.d>AR_RANGE) return;
+    const p=put(f.lat,f.lon,f.ele+w*((dem??f.ele)-f.ele),()=>AR_SIZE[f.type]??AR_SIZE.default); if(p.d>AR_RANGE) return;
     // within 100 m, keep the spot within ±10° of the horizon; farther out (e.g. sites on hills) use the true height
     if(p.d<100) p.pos.y=Math.max(-p.d*0.18,Math.min(p.d*0.18,p.pos.y));
     const col=EPOCHS[f.epoch].c;
     const el=arLabel('',`<b>${findName(f)}</b> · ${fmtDist(p.d)}<br><span style="opacity:.8">${epochName(f.epoch)}</span>`,()=>arShow(f));
     el.style.borderLeftColor=col;
-    mk(arModel(f.type,col),p,el,f);
+    mk(model(f.id,()=>arModel(f.type,col)),p,el,f);
   });
-  const hp=put(HUT.lat,HUT.lon,HUT.ele,0.012,4);
-  mk(arModel('', '#b5462b', true),hp,arLabel('hut',`<b>${t('hut')}</b><br>${t('hutSub',{d:fmtDist(hp.d)})}`,null),null);
+  // the hut is the calibration target, not a find: it grows with distance to stay visible from the valley
+  const hp=put(HUT.lat,HUT.lon,HUT.ele,d=>Math.max(4,d*0.012));
+  mk(model('hut',()=>arModel('', '#b5462b', true)),hp,arLabel('hut',`<b>${t('hut')}</b><br>${t('hutSub',{d:fmtDist(hp.d)})}`,null),null);
   ar.hut=ar.objs[ar.objs.length-1];
   ar.count=ar.objs.length-1;
   if(ar.circle) ar.circle.setLatLng([me.lat,me.lng]); else ar.circle=L.circle([me.lat,me.lng],{radius:AR_RANGE,color:'#b5462b',weight:1,dashArray:'4 4',fill:false,interactive:false}).addTo(map);
@@ -706,21 +736,26 @@ function arShow(f){
 // ---- render loop ----
 function arFrame(){
   if(!ar.on) return;
-  requestAnimationFrame(arFrame);
+  ar.raf=requestAnimationFrame(arFrame);
+  const now=performance.now();
+  if(now-ar.tFrame<AR_FRAME) return;                // about 30 fps is plenty for an overlay and halves the GPU load
+  ar.tFrame=now;
   const T=ar.T, cam=ar.cam, W=innerWidth, H=innerHeight;
   if(ar.size!==W+'x'+H+'/'+arVideo.videoWidth+'/'+ar.fov){
     ar.size=W+'x'+H+'/'+arVideo.videoWidth+'/'+ar.fov;
     ar.renderer.setSize(W,H,false); cam.aspect=W/H; cam.fov=arVfov(); cam.updateProjectionMatrix();
   }
   // smooth sensor jitter; snap when the user is dragging so the overlay follows the finger
-  cam.quaternion.slerp(camQuat(),ar.dragging?1:0.3);
+  cam.quaternion.slerp(camQuat(),ar.dragging?1:0.5);
   cam.updateMatrixWorld();
   ar.renderer.render(ar.scene,cam);
   // labels: project the top of each model, place nearest first and skip labels that would overlap
   const placed=[], v=new T.Vector3();
   [...ar.objs].sort((a,b)=>(a.f?a.p.d:-1)-(b.f?b.p.d:-1)).forEach(o=>{
     v.copy(o.p.pos); v.y+=o.p.s*1.25; v.project(cam);
-    const w=o.el.offsetWidth||120, h=o.el.offsetHeight||30, x=(v.x+1)/2*W;
+    // measured once per label: reading the size every frame forces a layout
+    if(!o.w&&o.el.offsetWidth){o.w=o.el.offsetWidth;o.h=o.el.offsetHeight;}
+    const w=o.w||120, h=o.h||30, x=(v.x+1)/2*W;
     // a model above or below the screen keeps its label, pinned to the top or bottom edge
     const y=Math.max(h,Math.min(H,(1-v.y)/2*H));
     const r={l:x-w/2,t:y-h,r:x+w/2,b:y};
@@ -741,7 +776,6 @@ function arFrame(){
       arEdge.style.left=ex+'px'; arEdge.style.top=ey+'px'; arEdge.style.display='block';
     }
   }
-  const now=performance.now();
   if(me && (!ar.tCone||now-ar.tCone>150)){ar.tCone=now; updateCone(); setArStat();}
 }
 // view cone on the minimap
@@ -804,6 +838,9 @@ async function arStart(){
   map.invalidateSize(); map.setZoom(13,{animate:false});
   if(!me && watchId===null) document.getElementById('btnLocate').click();
   setArStat();
+  // handled before the three.js import below, so leaving AR while it loads cannot leave the camera running
+  cam.then(s=>{ if(!ar.on){s.getTracks().forEach(x=>x.stop());return;} ar.stream=s; arVideo.srcObject=s; arVideo.play().catch(()=>{}); })
+     .catch(e=>{ ar.msg=t({NotAllowedError:'arCamDenied',SecurityError:'arCamDenied',NotFoundError:'arCamNone',NotReadableError:'arCamBusy'}[e.name]||'arNoCam',{m:e.name||e.message}); setArStat(); });
   try{
     if(!ar.T){
       ar.T=await import('https://unpkg.com/three@0.170.0/build/three.module.min.js');
@@ -822,14 +859,13 @@ async function arStart(){
     if(p!=='granted'||!ar.on) return;
     addEventListener('deviceorientation',onRel); addEventListener('deviceorientationabsolute',onAbs);
   });
-  cam.then(s=>{ if(!ar.on){s.getTracks().forEach(x=>x.stop());return;} ar.stream=s; arVideo.srcObject=s; arVideo.play().catch(()=>{}); })
-     .catch(e=>{ ar.msg=t({NotAllowedError:'arCamDenied',SecurityError:'arCamDenied',NotFoundError:'arCamNone',NotReadableError:'arCamBusy'}[e.name]||'arNoCam',{m:e.name||e.message}); setArStat(); });
   // without a sensor (desktop), start by facing the hut so the calibration point is in view
   setTimeout(()=>{ if(ar.on&&!ar.sensor){ if(!ar.cal&&me) ar.yaw=bearing(me.lat,me.lng,HUT.lat,HUT.lon); ar.msg=ar.msg||t('arNoSensor'); setArStat(); } },1500);
+  cancelAnimationFrame(ar.raf); ar.tFrame=0;
   arPlace(); arFrame();
 }
 function arStop(){
-  ar.on=false; document.body.classList.remove('ar'); setBtn('btnAR',false);
+  ar.on=false; document.body.classList.remove('ar'); setBtn('btnAR',false); cancelAnimationFrame(ar.raf);
   removeEventListener('deviceorientation',onRel); removeEventListener('deviceorientationabsolute',onAbs);
   if(ar.stream){ar.stream.getTracks().forEach(x=>x.stop());ar.stream=null;arVideo.srcObject=null;}
   ar.objs.forEach(o=>{ar.scene.remove(o.g);o.el.remove();}); ar.objs=[]; ar.hut=null;
